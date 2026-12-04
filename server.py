@@ -1074,6 +1074,8 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")  # the stream has no length: closing is how the browser learns it ended (else each run leaks one of its 6 sockets)
+        self.close_connection = True
         self.end_headers()
         evq = queue.Queue()
         ctl = {"stop": threading.Event(), "conns": []}
@@ -1178,6 +1180,8 @@ class ArtH:  # namespace holder (methods bound onto H below)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")  # the stream has no length: closing is how the browser learns it ended (else each run leaks one of its 6 sockets)
+        self.close_connection = True
         self.end_headers()
         evq = queue.Queue()
         for i in range(1, n + 1):
@@ -1234,6 +1238,8 @@ class AgentH:  # namespace holder (methods bound onto H below)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")  # the stream has no length: closing is how the browser learns it ended (else each run leaks one of its 6 sockets)
+        self.close_connection = True
         self.end_headers()
         evq = queue.Queue()
         for i in range(1, n + 1):
