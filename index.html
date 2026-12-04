@@ -346,9 +346,12 @@ function agg(){let s=0;for(const k in R)s+=R[k].tps||0; if(s>PEAK)PEAK=s; $('tot
 
 function finalize(i,state){
   const r=R[i]; if(!r||r.final)return; r.final=true;
-  r.e2eS=(performance.now()-r.t0)/1000; r.finalTokens=r.usageTok||Math.round(r.chars/4);
+  r.e2eS=(performance.now()-r.t0)/1000; r.finalTokens=r.usageTok||Math.round(r.chars/4.4);
+  // definitive per-stream rate = REAL tokens / decode window (first token -> done). Live converges to this.
+  r.decodeTps=r.finalTokens/Math.max(r.e2eS-(r.ttftS||0),0.001);
   const p=$('p'+i);
-  if(state==='done'){p.className='pill done';p.textContent='done';$('e2e'+i).textContent=r.e2eS.toFixed(1)+'s';}
+  if(state==='done'){p.className='pill done';p.textContent='done';$('e2e'+i).textContent=r.e2eS.toFixed(1)+'s';
+    $('tok'+i).textContent=r.finalTokens; $('tps'+i).textContent=r.decodeTps.toFixed(1);}
   else if(state==='err'){p.className='pill err';p.textContent='error';}
   else{p.className='pill idle';p.textContent='killed';}
   r.tps=0; agg();
@@ -363,28 +366,31 @@ function onEvent(ev){
   if(delta){ if(r.tFirst===null){r.tFirst=performance.now();r.ttftS=(r.tFirst-r.t0)/1000;$('ttft'+i).textContent=r.ttftS.toFixed(2)+'s';p.className='pill answer';p.textContent='answering';}
     r.chars+=delta.length; r.txt+=delta; if(r.txt.length<20000){out.textContent=r.txt;out.scrollTop=out.scrollHeight;} }
   if(ev.u)r.usageTok=ev.u;
-  if(r.tFirst){const est=r.usageTok||Math.round(r.chars/4),dt=(performance.now()-r.tFirst)/1000;
+  if(r.tFirst){const est=r.usageTok||Math.round(r.chars/4.4),dt=(performance.now()-r.tFirst)/1000;
     $('tok'+i).textContent=est;
-    if(dt>0.4){r.tps=est/dt; if(r.tps>(r.peakTps||0))r.peakTps=r.tps; $('tps'+i).textContent=r.tps.toFixed(1); agg();}}
+    // only update the live rate/peak on a real content chunk — the terminal usage-only chunk
+    // carries the real token count and would otherwise spike a phantom peak.
+    if(delta && dt>0.4){r.tps=est/dt; if(r.tps>(r.peakTps||0))r.peakTps=r.tps; $('tps'+i).textContent=r.tps.toFixed(1); agg();}}
 }
 
 function renderSummary(){
   if(SUMMED)return; SUMMED=true;
   const runs=Object.values(R).filter(r=>r.finalTokens>0);
   if(!runs.length){return;}
-  const tpss=runs.map(r=>r.peakTps||0), toks=runs.map(r=>r.finalTokens||0);
+  const tpss=runs.map(r=>r.decodeTps||r.peakTps||0), toks=runs.map(r=>r.finalTokens||0);
   const ttfts=runs.map(r=>r.ttftS).filter(x=>x!=null), e2es=runs.map(r=>r.e2eS).filter(x=>x!=null);
   const mean=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;
   const hi=Math.max(...tpss), lo=Math.min(...tpss), av=mean(tpss);
   const totalTok=toks.reduce((x,y)=>x+y,0);
   const wall=(performance.now()-RUN_T0)/1000;
   const combined=totalTok/wall;
+  const sustained=tpss.reduce((x,y)=>x+y,0);   // sum of real per-stream decode rates = concurrent aggregate
   const st=(k,v,u)=>`<div class="st"><div class="k">${k}</div><div class="v">${v}<span class="u"> ${u||''}</span></div></div>`;
   $('summary').innerHTML=`<div class="stiles">
-    ${st('Peak aggregate',PEAK.toFixed(1),'tok/s')}
+    ${st('Sustained aggregate',sustained.toFixed(1),'tok/s')}
     ${st('Combined avg',combined.toFixed(1),'tok/s')}
+    ${st('Peak agg (burst)',PEAK.toFixed(1),'tok/s')}
     ${st('Per-stream high',hi.toFixed(1),'tok/s')}
-    ${st('Per-stream low',lo.toFixed(1),'tok/s')}
     ${st('Per-stream avg',av.toFixed(1),'tok/s')}
     ${st('Total tokens',totalTok.toLocaleString(),'')}
     ${st('Avg TTFT',mean(ttfts).toFixed(2),'s')}
@@ -395,8 +401,8 @@ function renderSummary(){
   const share=
 `🚀 ${META.model} on ${META.hw} — ${runs.length} parallel coding agents
 • Total: ${totalTok.toLocaleString()} tokens in ${wall.toFixed(0)}s
-• Aggregate: ${PEAK.toFixed(1)} tok/s peak · ${combined.toFixed(1)} tok/s sustained
-• Per-stream: ${hi.toFixed(1)} high / ${lo.toFixed(1)} low / ${av.toFixed(1)} avg tok/s
+• Aggregate: ${sustained.toFixed(1)} tok/s sustained · ${combined.toFixed(1)} wall-avg · ${PEAK.toFixed(1)} peak burst
+• Per-stream decode: ${hi.toFixed(1)} high / ${lo.toFixed(1)} low / ${av.toFixed(1)} avg tok/s
 • TTFT ${mean(ttfts).toFixed(2)}s avg · E2E ${mean(e2es).toFixed(0)}s avg
 ${META.mix?`• Mixed prompts: ${META.mix.labels.join(', ')}\n`:''}Recipe by @Tech2Wild`;
   $('share').textContent=share;
@@ -542,7 +548,7 @@ function runOneSide(colId, key, n, prompt, mx, temp, think){
   const ctrl=new AbortController(); CMP[colId]=ctrl;
   const summarize=()=>{
     const runs=Object.values(R).filter(r=>r.finalTokens>0);
-    const tpss=runs.map(r=>r.peakTps||0), toks=runs.map(r=>r.finalTokens||0);
+    const tpss=runs.map(r=>r.decodeTps||r.peakTps||0), toks=runs.map(r=>r.finalTokens||0);
     const ttfts=runs.map(r=>r.ttftS).filter(x=>x!=null);
     const mean=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;
     const totalTok=toks.reduce((x,y)=>x+y,0), wall=(performance.now()-t0all)/1000, combined=wall>0?totalTok/wall:0;
@@ -552,16 +558,18 @@ function runOneSide(colId, key, n, prompt, mx, temp, think){
     return s;};
   return new Promise(async(resolve)=>{
     let resolved=false; const finish=()=>{if(!resolved){resolved=true;try{ctrl.abort();}catch(e){} resolve(summarize());}};
-    const finalize=(i,state)=>{const r=R[i]; if(!r||r.final)return; r.final=true; r.e2eS=(performance.now()-r.t0)/1000; r.finalTokens=r.usageTok||Math.round(r.chars/4);
+    const finalize=(i,state)=>{const r=R[i]; if(!r||r.final)return; r.final=true; r.e2eS=(performance.now()-r.t0)/1000; r.finalTokens=r.usageTok||Math.round(r.chars/4.4);
+      r.decodeTps=r.finalTokens/Math.max(r.e2eS-(r.ttftS||0),0.001);
+      if(state==='done'){const tp0=$(colId+'tps'+i); if(tp0)tp0.textContent=r.decodeTps.toFixed(1); const tk0=$(colId+'tok'+i); if(tk0)tk0.textContent=r.finalTokens+' tok';}
       const st=$(colId+'st'+i); if(st)st.textContent=state==='done'?'✓':(state==='err'?'⚠':'×'); r.tps=0; agg();
       if(Object.values(R).every(x=>x.final))finish();};
     const onEv=(ev)=>{const i=ev.run,r=R[i]; if(!r)return;
       if(ev.err){finalize(i,'err');return;} if(ev.killed){finalize(i,'killed');return;} if(ev.done){finalize(i,'done');return;}
       const d=ev.c||''; if(d){if(r.tFirst===null){r.tFirst=performance.now();r.ttftS=(r.tFirst-r.t0)/1000;} r.chars+=d.length;}
       if(ev.u)r.usageTok=ev.u;
-      if(r.tFirst){const est=r.usageTok||Math.round(r.chars/4),dt=(performance.now()-r.tFirst)/1000;
+      if(r.tFirst){const est=r.usageTok||Math.round(r.chars/4.4),dt=(performance.now()-r.tFirst)/1000;
         const tk=$(colId+'tok'+i);if(tk)tk.textContent=est+' tok';
-        if(dt>0.4){r.tps=est/dt; if(r.tps>(r.peakTps||0))r.peakTps=r.tps; const tp=$(colId+'tps'+i);if(tp)tp.textContent=r.tps.toFixed(1); agg();}}};
+        if(d && dt>0.4){r.tps=est/dt; if(r.tps>(r.peakTps||0))r.peakTps=r.tps; const tp=$(colId+'tps'+i);if(tp)tp.textContent=r.tps.toFixed(1); agg();}}};
     const url=`/runall?ep=${encodeURIComponent(ep)}&model=${encodeURIComponent(model)}&max_tokens=${mx}&temp=${temp}&think=${think}&n=${n}&prompt=${encodeURIComponent(prompt)}`;
     try{
       const rr=await fetch(url,{signal:ctrl.signal}); const rd=rr.body.getReader(),dec=new TextDecoder(); let buf='';
