@@ -10,3 +10,10 @@ runs.jsonl
 *.log
 nohup-*.log
 server-nohup.log
+recordings/
+# local backups (presets backups hold real endpoints; never publish)
+presets.json.*
+*.bak-*
+# v2 data (run history, sweeps, notes and recordings live in runs_dir; never publish)
+*.jsonl
+.DS_Store
