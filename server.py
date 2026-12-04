@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Coding Agent Latency Monitor — Kai build 2026-07-06.
+"""Coding Agent Latency Monitor (first build 2026-07-06).
 
 v3: REAL KILL SWITCH. All N runs are launched server-side and multiplexed over one
 SSE connection (bypasses the browser 6-conn limit). /kill sets a stop flag AND slams
@@ -7,7 +7,7 @@ every upstream model connection shut, so vLLM aborts the requests instantly and 
 GPUs actually stop (v1/v2 Stop only cut the browser; the server kept generating → GPUs
 pinned). Also real per-node GPU%/RAM via SSH for the 3090.
 """
-import json, re, urllib.request, urllib.parse, os, threading, queue, subprocess, time
+import json, re, urllib.request, urllib.parse, urllib.error, os, threading, queue, subprocess, time, socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "7900"))
@@ -55,18 +55,152 @@ HARNESS = _load_json("harness-profiles.json", {
     "Heavy agent (~46k ctx)":  {"sys": 30000, "tools": 14000, "tool_result": 2200},
 })
 
-# Persistent run history. Prefer an external drive so runs survive; fall back to local.
-_RUNS_ROOT = _load_json("config.json", {}).get("runs_dir") or "/Volumes/Seagate/coding-agent-monitor-runs"
+# Persistent run history + recordings: runs_dir from config.json (or $CALM_RUNS_DIR), e.g. an external drive
+# so runs survive; default = next to the server.
+_RUNS_ROOT = os.environ.get("CALM_RUNS_DIR") or _load_json("config.json", {}).get("runs_dir") or HERE
 RUNS_DIR = _RUNS_ROOT if os.path.isdir(os.path.dirname(_RUNS_ROOT.rstrip("/"))) else HERE
 try:
     os.makedirs(RUNS_DIR, exist_ok=True)
 except Exception:
     RUNS_DIR = HERE
 RUNS_FILE = os.path.join(RUNS_DIR, "runs.jsonl")
+# v2: recorded runs (every SSE event + its arrival time) for 1.0x real-time replay. They live next to
+# runs.jsonl (an external drive by default), never in the repo; recordings/ is gitignored as a fallback.
+REC_DIR = os.path.join(RUNS_DIR, "recordings")
+_REC_ID = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 
-STOP = threading.Event()          # set by /kill -> workers bail
+STOP = threading.Event()         # set by /kill -> workers bail
 CONNS = []                        # live upstream responses (so /kill can slam them shut)
 CLOCK = threading.Lock()
+# Each /runall gets its own stop flag + upstream list, so a browser that drops ONE run (or a dead
+# endpoint timing out late) can only ever stop that run. /kill still stops every run.
+RUNS_LIVE = []
+
+# ---- Endpoint health (/health): GET <ep>/models, 3 s timeout, cached. One probe per endpoint per
+# HEALTH_TTL at most (some endpoints are shared, busy boxes; keep this to a whisper). Real runs also
+# feed it for free: a streamed chunk proves "up" (and which model really answered), a connect error
+# proves "down". ----
+HEALTH_TTL = 60
+HEALTH_TIMEOUT = 3
+_HEALTH = {}             # endpoint -> {"up", "ms", "models", "err", "src", "ts"}
+_HEALTH_SEEN = {}        # endpoint -> (model id that answered a real run, ts)
+_HEALTH_INFLIGHT = {}    # endpoint -> threading.Event, set when its probe finishes
+_HEALTH_LOCK = threading.Lock()
+
+
+def _ep_model(val):
+    parts = str(val).split("|")
+    return parts[0].strip(), (parts[1].strip() if len(parts) > 1 else "")
+
+
+def _health_err(e):
+    """A short, host-free reason for a failed request."""
+    if isinstance(e, urllib.error.HTTPError):
+        return "http %d" % e.code
+    r = getattr(e, "reason", e)
+    s = str(r).lower()
+    if isinstance(r, socket.timeout) or "timed out" in s:
+        return "timeout"
+    if "refused" in s:
+        return "refused"
+    if "unreachable" in s or "no route" in s:
+        return "unreachable"
+    if "nodename" in s or "not known" in s or "name resolution" in s:
+        return "dns"
+    if "reset" in s:
+        return "reset"
+    return "error"
+
+
+def _model_match(expected, served):
+    n = lambda x: str(x).strip().lower().rsplit("/", 1)[-1]
+    e = n(expected)
+    return any(n(x) == e for x in served) if e else None
+
+
+def _health_probe(ep, ev):
+    t0 = time.time()
+    res = {"up": False, "ms": None, "models": [], "err": None, "src": "probe"}
+    try:
+        with urllib.request.urlopen(ep.rstrip("/") + "/models", timeout=HEALTH_TIMEOUT) as r:
+            raw = r.read(512 * 1024)
+        res.update(up=True, ms=int((time.time() - t0) * 1000))
+        try:
+            j = json.loads(raw.decode("utf-8", "ignore"))
+            data = [m for m in (j.get("data") or []) if isinstance(m, dict) and m.get("id")][:8]
+            res["models"] = [str(m.get("id"))[:120] for m in data]
+            res["max_len"] = next((int(m["max_model_len"]) for m in data if isinstance(m.get("max_model_len"), int)), None)
+            # vLLM's "root" = the weights behind a (possibly aliased) id; basename only, never a path
+            res["roots"] = [str(m.get("root") or "").rstrip("/").rsplit("/", 1)[-1][:120] for m in data]
+        except Exception:
+            pass
+    except urllib.error.HTTPError as e:
+        # the server answered, it just has no model list (some shims): up, flagged in the UI
+        res.update(up=True, ms=int((time.time() - t0) * 1000), err=_health_err(e))
+    except Exception as e:
+        res["err"] = _health_err(e)
+    res["ts"] = time.time()
+    with _HEALTH_LOCK:
+        _HEALTH[ep] = res
+        _HEALTH_INFLIGHT.pop(ep, None)
+    ev.set()
+
+
+def _health_note(ep, up, model=None, err=None):
+    now = time.time()
+    with _HEALTH_LOCK:
+        if model:
+            _HEALTH_SEEN[ep] = (str(model)[:120], now)
+        cur = _HEALTH.get(ep)
+        if up:
+            if cur and cur.get("up"):
+                cur["ts"] = max(cur["ts"], now)
+            else:
+                _HEALTH[ep] = {"up": True, "ms": None, "models": [], "err": None, "src": "run", "ts": now}
+        else:
+            _HEALTH[ep] = {"up": False, "ms": None, "models": [], "err": err, "src": "run", "ts": now}
+
+
+def _health_snapshot(keys=None):
+    """Health of every preset (or just `keys`), probing only endpoints whose result is older than
+    HEALTH_TTL. Presets that share an endpoint share one probe. Never returns the endpoint itself."""
+    items = [(k, v) for k, v in PRESETS.items() if keys is None or k in keys]
+    waits = []
+    now = time.time()
+    with _HEALTH_LOCK:
+        for ep in dict.fromkeys(_ep_model(v)[0] for _, v in items):
+            if not ep:
+                continue
+            ev = _HEALTH_INFLIGHT.get(ep)
+            if ev is None:
+                cur = _HEALTH.get(ep)
+                if cur is not None and now - cur["ts"] < HEALTH_TTL:
+                    continue
+                ev = threading.Event()
+                _HEALTH_INFLIGHT[ep] = ev
+                threading.Thread(target=_health_probe, args=(ep, ev), daemon=True).start()
+            waits.append(ev)
+    for ev in waits:
+        ev.wait(HEALTH_TIMEOUT + 2)
+    out = []
+    now = time.time()
+    with _HEALTH_LOCK:
+        for k, v in items:
+            ep, model = _ep_model(v)
+            h = _HEALTH.get(ep)
+            row = {"key": k, "expected": model}
+            if not h:
+                row["state"] = "checking"
+            else:
+                served = h.get("models") or []
+                row.update(state="up" if h["up"] else "down", ms=h.get("ms"), err=h.get("err"),
+                           served=served, roots=h.get("roots") or [], max_len=h.get("max_len"), age=int(now - h["ts"]), src=h.get("src"),
+                           match=_model_match(model, served) if served else None)
+            seen = _HEALTH_SEEN.get(ep)
+            if seen and now - seen[1] < 6 * 3600:
+                row.update(seen=seen[0], seen_match=_model_match(model, [seen[0]]))
+            out.append(row)
+    return {"ttl": HEALTH_TTL, "presets": out}
 
 # ---- Live Fleet + Live Models (/api/fleet): every device + switch + every up model ----
 # The rich fleet is described by a gitignored fleet.json (see fleet.example.json):
@@ -186,7 +320,7 @@ def _probe_model(name, ep, out):
     """Is this endpoint serving? Hit /v1/models (up check) then /metrics for load. Fills out[ep]
     only when up so callers can drop dead endpoints."""
     try:
-        urllib.request.urlopen(ep.rstrip("/") + "/models", timeout=3).read()
+        urllib.request.urlopen(ep.rstrip("/") + "/models", timeout=1.5).read()
     except Exception:
         return
     host = urllib.parse.urlparse(ep).hostname or ep
@@ -194,7 +328,7 @@ def _probe_model(name, ep, out):
          "running": None, "waiting": None, "kv": None}
     try:
         base = ep.rsplit("/v1", 1)[0]
-        raw = urllib.request.urlopen(base + "/metrics", timeout=3).read().decode("utf-8", "ignore")
+        raw = urllib.request.urlopen(base + "/metrics", timeout=1.5).read().decode("utf-8", "ignore")
         for line in raw.splitlines():
             if line.startswith("#"):
                 continue
@@ -421,28 +555,40 @@ def _fleet_snapshot():
     return data
 
 
-def stream_one(idx, ep, model, prompt, mx, temp, think, q):
+def stream_one(idx, ep, model, prompt, mx, temp, think, q, cus=False, ctl=None):
+    stop = ctl["stop"] if ctl else STOP
+    conns = ctl["conns"] if ctl else CONNS
+    # GLM-5.3-Flash: force thinking OFF regardless of the global toggle (2026-08-26)
+    if "glm-5.3" in model.lower() or "glm53" in model.lower():
+        think = False
     ctk = {"enable_thinking": think}
     # MiniMax-M3 uses its own thinking flag, not enable_thinking. Only send it to M3/MiniMax
     # endpoints (sending it to other models errors them out).
     if "minimax" in model.lower() or "m3" in model.lower():
         ctk["thinking_mode"] = "enabled" if think else "disabled"
+    so = {"include_usage": True}
+    if cus:
+        # v2 opt-in: usage on EVERY chunk (vLLM continuous_usage_stats) so the live token count is
+        # exact even when spec decode puts several tokens in one chunk. v1 never sends this.
+        so["continuous_usage_stats"] = True
     body = {"model": model, "messages": [{"role": "user", "content": prompt}],
             "max_tokens": mx, "temperature": temp, "stream": True,
-            "stream_options": {"include_usage": True},
+            "stream_options": so,
             "chat_template_kwargs": ctk}
     r = None
+    first = True
+    sent_p = False
     try:
-        if STOP.is_set():
+        if stop.is_set():
             q.put({"run": idx, "killed": True}); return
         req = urllib.request.Request(ep.rstrip("/") + "/chat/completions",
                                      data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         r = urllib.request.urlopen(req, timeout=900)
         with CLOCK:
-            CONNS.append(r)
+            conns.append(r)
         for raw in r:
-            if STOP.is_set():
+            if stop.is_set():
                 break
             line = raw.decode("utf-8", "ignore")
             if not line.startswith("data:"):
@@ -454,17 +600,44 @@ def stream_one(idx, ep, model, prompt, mx, temp, think, q):
                 j = json.loads(d)
             except Exception:
                 continue
+            m_id = None
+            if first:
+                first = False
+                _health_note(ep, True, j.get("model"))
+                if cus and j.get("model"):
+                    m_id = str(j.get("model"))[:120]   # v2: which model really answered
             ch = (j.get("choices") or [{}])[0]
             _dd = ch.get("delta") or {}
             # reasoning models (M3, DS4, GLM) stream thinking in delta.reasoning with content=null;
             # count those tokens too or the monitor shows nothing during the think phase
             delta = (_dd.get("content") or "") or (_dd.get("reasoning") or "") or (_dd.get("reasoning_content") or "")
-            u = (j.get("usage") or {}).get("completion_tokens")
-            if delta or u:
-                q.put({"run": idx, "c": delta, "u": u})
-        q.put({"run": idx, "killed": True} if STOP.is_set() else {"run": idx, "done": True})
+            usage = j.get("usage") or {}
+            u = usage.get("completion_tokens")
+            fr = ch.get("finish_reason") if cus else None
+            pt = usage.get("prompt_tokens") if (cus and not sent_p) else None
+            if delta or u or m_id or fr or pt:
+                ev = {"run": idx, "c": delta, "u": u}
+                if m_id:
+                    ev["m"] = m_id
+                if pt:
+                    ev["p"] = pt; sent_p = True      # v2: exact prompt size (context sweep)
+                if fr:
+                    ev["f"] = fr                     # v2: stop vs length (quality badge)
+                q.put(ev)
+        q.put({"run": idx, "killed": True} if stop.is_set() else {"run": idx, "done": True})
     except Exception as e:
-        q.put({"run": idx, "killed": True} if STOP.is_set() else {"run": idx, "err": str(e)[:160]})
+        if r is None and not stop.is_set() and not isinstance(e, urllib.error.HTTPError):
+            _health_note(ep, False, err=_health_err(e))
+        msg = str(e)
+        if isinstance(e, urllib.error.HTTPError):
+            try:   # the server's own reason (e.g. "model ... does not exist") beats "HTTP Error 404"
+                j = json.loads(e.read(4096).decode("utf-8", "ignore"))
+                em = j.get("message") or (j.get("error") or {}).get("message") if isinstance(j, dict) else None
+                if em:
+                    msg = "HTTP %d: %s" % (e.code, em)
+            except Exception:
+                pass
+        q.put({"run": idx, "killed": True} if stop.is_set() else {"run": idx, "err": msg[:160]})
     finally:
         try:
             if r:
@@ -490,6 +663,9 @@ def _filler(tokens):
 def _stream_turn(run, turn, ep, model, messages, cap, temp, think, q):
     """One real streaming chat call. Emits live ttft/deltas; returns timing. Captures the REAL
     prefill size (usage.prompt_tokens) and decode tokens (usage.completion_tokens)."""
+    # GLM-5.3-Flash: force thinking OFF regardless of the global toggle (2026-08-26)
+    if "glm-5.3" in model.lower() or "glm53" in model.lower():
+        think = False
     ctk = {"enable_thinking": think}
     if "minimax" in model.lower() or "m3" in model.lower():
         ctk["thinking_mode"] = "enabled" if think else "disabled"
@@ -609,6 +785,40 @@ def _agent_one(run, ep, model, prof, prompt, history, turns, tool_ms, final_max,
         q.put({"run": run, "err": str(e)[:160]})
 
 
+def _read_jsonl(path):
+    rows = []
+    try:
+        with open(path) as f:
+            for ln in f:
+                ln = ln.strip()
+                if ln:
+                    try:
+                        rows.append(json.loads(ln))
+                    except Exception:
+                        pass
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def _rec_list():
+    """Recordings, newest first: just the small header of each file (meta + summary), not the events."""
+    out = []
+    try:
+        names = sorted((n for n in os.listdir(REC_DIR) if n.endswith(".json")), reverse=True)[:100]
+    except Exception:
+        names = []
+    for n in names:
+        try:
+            with open(os.path.join(REC_DIR, n)) as f:
+                rec = json.load(f)
+            out.append({"id": n[:-5], "meta": rec.get("meta", {}), "summary": rec.get("summary", {}),
+                        "events": len(rec.get("events", []))})
+        except Exception:
+            pass
+    return {"recordings": out, "store": REC_DIR}
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -629,8 +839,25 @@ class H(BaseHTTPRequestHandler):
         if u.path in ("/", "/index.html"):
             with open(os.path.join(HERE, "index.html"), "rb") as f:
                 self._send(200, "text/html; charset=utf-8", f.read())
+        elif u.path in ("/v2", "/v2a", "/v2b"):
+            # v2: one page, two themes (CORE / TAPE). /v2a and /v2b open it in that theme.
+            with open(os.path.join(HERE, "index_v2.html"), "rb") as f:
+                self._send(200, "text/html; charset=utf-8", f.read())
+        elif u.path == "/rec/list":
+            self._send(200, "application/json", json.dumps(_rec_list()).encode())
+        elif u.path == "/rec/get":
+            rid = q.get("id", [""])[0]
+            p = os.path.join(REC_DIR, rid + ".json")
+            if _REC_ID.match(rid) and os.path.isfile(p):
+                with open(p, "rb") as f:
+                    self._send(200, "application/json", f.read())
+            else:
+                self._send(404, "application/json", b'{"err":"no such recording"}')
         elif u.path == "/presets":
             self._send(200, "application/json", json.dumps(PRESETS).encode())
+        elif u.path == "/health":
+            keys = q.get("key")
+            self._send(200, "application/json", json.dumps(_health_snapshot(set(keys) if keys else None)).encode())
         elif u.path == "/kill":
             STOP.set()
             n = 0
@@ -641,6 +868,14 @@ class H(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                 CONNS.clear()
+                for c in RUNS_LIVE:
+                    c["stop"].set()
+                    for r in c["conns"]:
+                        try:
+                            r.close(); n += 1
+                        except Exception:
+                            pass
+                    c["conns"].clear()
             self._send(200, "application/json", json.dumps({"ok": True, "closed": n}).encode())
         elif u.path == "/hw":
             self._hw(q.get("ep", [""])[0])
@@ -668,7 +903,21 @@ class H(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 pass
             rows.reverse()  # newest first
+            # annotations (e.g. a peak inflated by a delivery pause) live beside runs.jsonl; rows are never rewritten
+            notes = {}
+            for n in _read_jsonl(os.path.join(RUNS_DIR, "run_notes.jsonl")):
+                notes[(n.get("ts"), n.get("model"))] = n
+            for r in rows:
+                n = notes.get((r.get("ts"), r.get("model")))
+                if n:
+                    r["note"] = n.get("note")
+                    if n.get("peak_fixed") is not None:
+                        r["peak_fixed"] = n["peak_fixed"]
             self._send(200, "application/json", json.dumps({"runs": rows, "store": RUNS_FILE}).encode())
+        elif u.path == "/sweeps":
+            rows = _read_jsonl(os.path.join(RUNS_DIR, "sweeps.jsonl"))
+            rows.reverse()
+            self._send(200, "application/json", json.dumps({"sweeps": rows[:200]}).encode())
         else:
             self._send(404, "text/plain", b"nope")
 
@@ -683,29 +932,99 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, "application/json", json.dumps({"ok": True, "store": RUNS_FILE}).encode())
             except Exception as e:
                 self._send(200, "application/json", json.dumps({"ok": False, "err": str(e)[:140]}).encode())
+        elif u.path == "/qa":
+            # quality badge helper: does this Python parse? compile() only, the code is never run
+            try:
+                ln = int(self.headers.get("Content-Length", 0))
+                if ln <= 0 or ln > 400 * 1024:
+                    raise ValueError("bad size")
+                req = json.loads(self.rfile.read(ln).decode("utf-8", "ignore"))
+                res = {"ok": True, "err": None}
+                if req.get("lang") == "py":
+                    try:
+                        compile(str(req.get("code", "")), "<qa>", "exec")
+                    except SyntaxError as e:
+                        res = {"ok": False, "err": "line %s: %s" % (e.lineno, (e.msg or "syntax error")[:80])}
+                self._send(200, "application/json", json.dumps(res).encode())
+            except Exception as e:
+                self._send(200, "application/json", json.dumps({"ok": None, "err": str(e)[:80]}).encode())
+        elif u.path == "/sweep/save":
+            try:
+                ln = int(self.headers.get("Content-Length", 0))
+                if ln <= 0 or ln > 2 * 1024 * 1024:
+                    raise ValueError("bad size")
+                rec = json.loads(self.rfile.read(ln).decode("utf-8", "ignore"))
+                if not isinstance(rec, dict) or rec.get("kind") not in ("ctx", "users"):
+                    raise ValueError("bad sweep")
+                with open(os.path.join(RUNS_DIR, "sweeps.jsonl"), "a") as f:
+                    f.write(json.dumps(rec) + "\n")
+                self._send(200, "application/json", json.dumps({"ok": True}).encode())
+            except Exception as e:
+                self._send(200, "application/json", json.dumps({"ok": False, "err": str(e)[:140]}).encode())
+        elif u.path == "/rec/save":
+            try:
+                ln = int(self.headers.get("Content-Length", 0))
+                if ln <= 0 or ln > 40 * 1024 * 1024:
+                    raise ValueError("bad size")
+                rec = json.loads(self.rfile.read(ln).decode("utf-8", "ignore"))
+                if not isinstance(rec, dict) or not isinstance(rec.get("events"), list):
+                    raise ValueError("bad recording")
+                os.makedirs(REC_DIR, exist_ok=True)
+                rid = time.strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9]+", "-", str(rec.get("meta", {}).get("model", "run")))[:40].strip("-")
+                rec["id"] = rid
+                with open(os.path.join(REC_DIR, rid + ".json"), "w") as f:
+                    json.dump(rec, f, separators=(",", ":"))
+                self._send(200, "application/json", json.dumps({"ok": True, "id": rid}).encode())
+            except Exception as e:
+                self._send(200, "application/json", json.dumps({"ok": False, "err": str(e)[:140]}).encode())
         else:
             self._send(404, "text/plain", b"nope")
 
     def _hw(self, ep):
-        out = {"running": None, "waiting": None, "gpu_cache": None, "gpus": [], "ram": None}
+        out = {"running": None, "waiting": None, "gpu_cache": None, "gpus": [], "ram": None,
+               # v2 extras (v1 ignores them): newer-vLLM KV %, spec-decode counters, engine token counter
+               "kv": None, "spec": None, "gen_total": None}
         try:
             base = ep.rsplit("/v1", 1)[0]
             raw = urllib.request.urlopen(base + "/metrics", timeout=5).read().decode("utf-8", "ignore")
+            spec = {}
             for line in raw.splitlines():
                 if line.startswith("#"):
                     continue
-                if "num_requests_running{" in line:
+                if line.startswith("vllm:cache_config_info{"):
+                    lab = dict(re.findall(r'(\w+)="([^"]*)"', line))
+                    try:
+                        out["kv_block"] = int(lab.get("block_size"))
+                        out["kv_blocks"] = int(lab.get("num_gpu_blocks"))
+                        out["kv_pool"] = out["kv_block"] * out["kv_blocks"]   # tokens the KV cache can hold
+                    except Exception:
+                        pass
+                elif "num_requests_running{" in line:
                     out["running"] = float(line.rsplit(" ", 1)[-1])
                 elif "num_requests_waiting{" in line:
                     out["waiting"] = float(line.rsplit(" ", 1)[-1])
                 elif "gpu_cache_usage_perc{" in line:
                     out["gpu_cache"] = round(float(line.rsplit(" ", 1)[-1]) * 100, 1)
+                elif "kv_cache_usage_perc{" in line:
+                    out["kv"] = round(float(line.rsplit(" ", 1)[-1]) * 100, 1)
+                elif line.startswith("vllm:generation_tokens_total{"):
+                    out["gen_total"] = float(line.rsplit(" ", 1)[-1])
+                elif line.startswith("vllm:spec_decode_num_drafts_total{"):
+                    spec["drafts"] = float(line.rsplit(" ", 1)[-1])
+                elif line.startswith("vllm:spec_decode_num_draft_tokens_total{"):
+                    spec["draft_tokens"] = float(line.rsplit(" ", 1)[-1])
+                elif line.startswith("vllm:spec_decode_num_accepted_tokens_total{"):
+                    spec["accepted"] = float(line.rsplit(" ", 1)[-1])
+            if spec:
+                out["spec"] = spec
+            if out["kv"] is None:
+                out["kv"] = out["gpu_cache"]
         except Exception:
             pass
         for sub, (hostspec, key, name) in NODES.items():
             if sub in ep:
                 try:
-                    cmd = ("nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu "
+                    cmd = ("nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,name "
                            "--format=csv,noheader,nounits; echo ---; free -g | awk '/Mem:/{print $3\"/\"$2}'")
                     r = subprocess.run(["ssh", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
                                         "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=no", hostspec, cmd],
@@ -713,8 +1032,12 @@ class H(BaseHTTPRequestHandler):
                     gsec, _, rsec = r.stdout.partition("---")
                     for ln in gsec.strip().splitlines():
                         p = [x.strip() for x in ln.split(",")]
-                        if len(p) == 5:
-                            out["gpus"].append({"i": p[0], "util": p[1], "used": p[2], "total": p[3], "temp": p[4]})
+                        if len(p) >= 5:
+                            g = {"i": p[0], "util": p[1], "used": p[2], "total": p[3], "temp": p[4]}
+                            if len(p) >= 7:
+                                g["power"] = p[5]
+                                g["name"] = ",".join(p[6:])
+                            out["gpus"].append(g)
                     out["ram"] = rsec.strip() or None
                 except Exception:
                     pass
@@ -737,6 +1060,14 @@ class H(BaseHTTPRequestHandler):
                 prompts = None
         mx = int(q.get("max_tokens", ["1024"])[0]); temp = float(q.get("temp", ["0.2"])[0])
         think = q.get("think", ["1"])[0] == "1"; n = max(1, min(256, int(q.get("n", ["6"])[0])))
+        cus = q.get("cus", ["0"])[0] == "1"   # v2 opt-in: exact per-chunk token counts
+        # v2 context sweep: prepend ~ctx tokens of generic filler, opened by a unique tag so the server's
+        # prefix cache can't serve it (that would fake the prefill time)
+        try:
+            ctx = max(0, min(2000000, int(q.get("ctx", ["0"])[0] or 0)))
+        except ValueError:
+            ctx = 0
+        nonce = re.sub(r"[^A-Za-z0-9]", "", q.get("nonce", [""])[0])[:24] or ("%x" % int(time.time() * 1000))
         STOP.clear()
         with CLOCK:
             CONNS.clear()
@@ -745,27 +1076,60 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         evq = queue.Queue()
+        ctl = {"stop": threading.Event(), "conns": []}
+        with CLOCK:
+            RUNS_LIVE.append(ctl)
         for i in range(1, n + 1):
             p_i = prompts[(i - 1) % len(prompts)] if prompts else prompt
-            threading.Thread(target=stream_one, args=(i, ep, model, p_i, mx, temp, think, evq), daemon=True).start()
+            if ctx:
+                p_i = ("Context sample %s-%d. Filler text for a context-length test follows.\n\n" % (nonce, i)
+                       + _ctx_filler(ctx) + "\n\nEnd of filler. Ignore it and answer this instead: " + p_i)
+            threading.Thread(target=stream_one, args=(i, ep, model, p_i, mx, temp, think, evq, cus, ctl), daemon=True).start()
         done = 0
         try:
             while done < n:
-                ev = evq.get()
+                try:
+                    ev = evq.get(timeout=5)
+                except queue.Empty:
+                    # heartbeat: an SSE comment every client skips. While a dead or stuck endpoint
+                    # sends nothing, this is how a closed browser gets noticed within seconds.
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
                 if ev.get("done") or ev.get("err") or ev.get("killed"):
                     done += 1
                 self.wfile.write(("data: " + json.dumps(ev) + "\n\n").encode())
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            # browser vanished — slam upstream too so GPUs don't keep churning
-            STOP.set()
+        except ConnectionError:
+            # browser vanished — slam THIS run's upstream calls so GPUs don't keep churning
+            # (other runs, e.g. the other side of a Compare, keep going)
+            ctl["stop"].set()
             with CLOCK:
-                for r in CONNS:
+                for r in ctl["conns"]:
                     try:
                         r.close()
                     except Exception:
                         pass
-                CONNS.clear()
+                ctl["conns"].clear()
+        finally:
+            with CLOCK:
+                if ctl in RUNS_LIVE:
+                    RUNS_LIVE.remove(ctl)
+
+
+_CTX_WORDS = ("river stone table window garden morning signal pattern number letter market station "
+              "bridge forest silver paper engine circle orange planet winter summer valley harbor "
+              "lantern meadow copper canyon violet thunder marble castle compass ladder").split()
+
+
+def _ctx_filler(tokens):
+    """~`tokens` tokens of plain filler (common words are ~1 token each). Generic, nothing proprietary."""
+    out, k = [], 0
+    for i in range(max(1, tokens)):
+        out.append(_CTX_WORDS[(i * 7 + k) % len(_CTX_WORDS)])
+        if i % 13 == 12:
+            out[-1] += "."; k += 1
+    return " ".join(out)
 
 
 def _art_prompt(i, n, w, h, shape):

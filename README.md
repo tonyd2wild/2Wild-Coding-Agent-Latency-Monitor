@@ -6,13 +6,88 @@ Great for stress-testing a local rig (DGX Spark, RTX box, etc.) under concurrent
 
 > Inspired by [@sonoda_mj](https://x.com/sonoda_mj)'s parallel-agent DGX Spark bench. Built to make that kind of result one click to reproduce and share.
 
+## v2 · CALM (new)
+
+![CORE theme, replay of an 8-agent run](docs/v2-core.png)
+
+A second front end for the same server, at **`/v2`**. v1 stays at `/` unchanged.
+
+| TAPE theme | Context + users sweeps |
+|---|---|
+| ![TAPE theme](docs/v2-tape.png) | ![Sweeps](docs/v2-sweeps.png) |
+
+**What's new**
+
+- **Two themes, one page.** **CORE** puts live code cards on the left and the aggregate tok/s ring on the right. **TAPE** is a wide bar tape over a grid of agent cards. Switch in the top bar or press `T`. The choice is remembered, and switching never drops a live run or a replay. `/v2a` opens CORE and `/v2b` opens TAPE.
+- **Throughput tape.** Each bar covers 250 ms. The peak bar is amber with a PEAK flag, the running average is a dashed AVG line, and a green tick marks each agent's finish.
+- **GPU and KV meters.** These show per-GPU utilization, power and temperature (`nvidia-smi` over SSH when `nodes.json` is set up), plus the server's KV-cache use and requests running/waiting from vLLM `/metrics`.
+- **Workload picker.** The chip next to RUN (or `P`) picks one of 8 workloads: coding agents, code, math, prose, structured, narrative, JSON, or mixed. Each has 8 synthetic benchmark prompts. Run history and recordings store the workload, and the **Types** tab shows the latest run, the best run and a recent list for each one.
+- **Health check and fail-fast.** The endpoint list shows up, down or wrong model. Each endpoint gets one `GET /v1/models` at most once a minute. A run that gets no first token within *Fail after* seconds stops cleanly. It reports **Endpoint down**, or **Endpoint busy** with the queue depth when the server is up but saturated.
+- **Record and replay.** Every live run saves its full token timeline. Replay any run at 1.0× real time from the RIG panel or with `?replay=<id>`.
+- **Film mode.** `F` or `?film=1` hides the app chrome for clean screen recordings.
+- **Context sweep.** One request at growing prompt sizes (2K, 9K, 32K, 128K, then the model's max context, capped by the KV pool). It charts TTFT, prefill tok/s and decode tok/s, with a fresh nonce on every step so the prefix cache can't flatter the numbers.
+- **Users sweep.** Runs 1, 2, 4, 8 and 16 parallel streams and reports aggregate tok/s, per-stream tok/s, TTFT and scaling efficiency.
+- **QA badges.** Each agent's output gets a quick check: Python must parse (the server only calls `compile()` and never runs it), JSON must parse, and code or JSON truncated at *Max tok* is marked `cut`.
+- **Honest peaks.** If no tokens arrive for 400 ms or more while streams are open (a browser or network stall), the peak window can't straddle that gap, so a catch-up burst can't inflate the peak. Runs that had a pause are flagged.
+- **Share card.** A 1200×630 PNG of the run: model, quant chips, aggregate, peak, per agent, TTFT and the tape. It never shows hosts, IPs or ports.
+
+![Share card](docs/v2-share-card.png)
+
+- **Board.** A leaderboard by model and workload, with filters. Partial runs (some agents failed) are saved and flagged but kept off the board.
+- **Auto-start.** An optional launchd job keeps the server up on macOS (see below).
+
+**Run it**
+
+```bash
+python3 server.py                     # serves on :7900
+# v2:  http://localhost:7900/v2       (CORE / TAPE toggle in the top bar)
+#      http://localhost:7900/v2a      CORE    http://localhost:7900/v2b   TAPE
+# v1:  http://localhost:7900/
+```
+
+Open **RIG** (`G`) to pick an endpoint, *Parallel* (default 8), *Max tok*, temperature, thinking and *Fail after*. Pick prompts with the chip by RUN (`P`), then press **RUN** (`R`).
+
+| Key | Action |
+|---|---|
+| `R` | run |
+| `K` / `Esc` | stop the run (or close RIG) |
+| `P` | prompt / workload picker |
+| `G` | RIG panel |
+| `F` | film mode |
+| `T` | switch theme (CORE / TAPE) |
+
+**Auto-start on macOS (optional)**
+
+Save as `~/Library/LaunchAgents/com.example.calm.plist`, edit the two paths, then run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.calm.plist`.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.calm</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/env</string><string>python3</string><string>server.py</string></array>
+  <key>WorkingDirectory</key><string>/path/to/coding-agent-latency-monitor</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/tmp/latency-monitor.log</string>
+  <key>StandardErrorPath</key><string>/tmp/latency-monitor.log</string>
+  <key>EnvironmentVariables</key><dict><key>PYTHONUNBUFFERED</key><string>1</string></dict>
+</dict></plist>
+```
+
+- Restart: `launchctl kickstart -k gui/$(id -u)/com.example.calm`
+- Stop: `launchctl bootout gui/$(id -u)/com.example.calm`
+- If `runs_dir` is on an external drive, macOS privacy controls can stop a launchd job from reading or writing it. The page then warns *not saved*. Point `ProgramArguments` at a Python that has Full Disk Access, or keep `runs_dir` local.
+- Fallback without launchd: `nohup python3 server.py > /tmp/latency-monitor.log 2>&1 &`
+
 ## Features
 
 - **True parallelism** — all N runs are launched **server-side** and multiplexed back over one connection, so you're not capped by the browser's ~6-connections-per-host limit. Goes up to 32 parallel.
 - **Real kill switch** — `Stop` / `🛑 KILL ALL` (and closing the tab) tell the server to slam every upstream model connection shut, so the backend **actually aborts** the requests and your GPUs stop. No runaway jobs after you hit stop.
 - **Live per-run metrics** — TTFT, live tok/s, end-to-end time, token count, streaming output.
 - **Hardware strip** — pulls vLLM `/metrics` (running/waiting/KV-cache) for the current endpoint during a run, and — optionally — **real per-GPU util / memory / temperature via SSH** (see `nodes.json`).
-- **🖥️ Live Fleet** — an always-on, command-center-dense view of your **whole rig** at once, polled in parallel (starts on page load, not just during a run). Each device gets a compact header (name + reachable dot + jump badge) followed by **one mini-module per GPU** (GPU 0, GPU 1, … each its own card with an animated util bar, a colored temp pill, and VRAM used/total), plus system RAM. Add an optional **`"group"`** to lay several devices out together: every device sharing a group value renders as **one full-width horizontal row** of GPU modules — a multi-GPU box (e.g. a quad-3090) spreads its four GPUs across the row, while a set of single-GPU boxes (e.g. four DGX Sparks) each contribute a module tagged with the device name (`Bluey · GPU0`) so you can tell them apart. Devices with no `group` render standalone as before. Devices can be **direct** (`ssh -i key user@host`) or reached through a **nested bastion** (`"jump": "jumpuser@jumphost"`): the app ssh's into the jump host, which then reaches the inner node with its own LAN access, so you only need to reach the bastion (ideal for Tailscale-gated or LAN-only cluster nodes). An optional **fabric-switch module** (RouterOS/MikroTik over SSH) shows switch/CPU temps and a dense row of active fabric ports with live Tx/Rx and link speed. Unreachable devices/GPUs/switch dim gracefully as *offline* instead of erroring. Config-driven via `fleet.json` (see below). Backed by `GET /api/fleet` (parallel SSH with short timeouts + a server-side cache so rapid polls never spam SSH; the switch is refreshed on a slow background cadence so a slow jump-host round-trip never blocks the view).
+- **🖥️ Live Fleet** — an always-on, command-center-dense view of your **whole rig** at once, polled in parallel (starts on page load, not just during a run). Each device gets a compact header (name + reachable dot + jump badge) followed by **one mini-module per GPU** (GPU 0, GPU 1, … each its own card with an animated util bar, a colored temp pill, and VRAM used/total), plus system RAM. Add an optional **`"group"`** to lay several devices out together: every device sharing a group value renders as **one full-width horizontal row** of GPU modules — a multi-GPU box (e.g. a quad-3090) spreads its four GPUs across the row, while a set of single-GPU boxes (e.g. four DGX Sparks) each contribute a module tagged with the device name (`Node A · GPU0`) so you can tell them apart. Devices with no `group` render standalone as before. Devices can be **direct** (`ssh -i key user@host`) or reached through a **nested bastion** (`"jump": "jumpuser@jumphost"`): the app ssh's into the jump host, which then reaches the inner node with its own LAN access, so you only need to reach the bastion (ideal for Tailscale-gated or LAN-only cluster nodes). An optional **fabric-switch module** (RouterOS/MikroTik over SSH) shows switch/CPU temps and a dense row of active fabric ports with live Tx/Rx and link speed. Unreachable devices/GPUs/switch dim gracefully as *offline* instead of erroring. Config-driven via `fleet.json` (see below). Backed by `GET /api/fleet` (parallel SSH with short timeouts + a server-side cache so rapid polls never spam SSH; the switch is refreshed on a slow background cadence so a slow jump-host round-trip never blocks the view).
 - **🧠 Live Models** — a big live card per model that's actually up, spread across one full-width row: it probes each unique preset endpoint's `/v1/models`, and for the ones responding shows the model name, endpoint host, live **requests running / waiting**, **KV-cache %** (with an animated bar), and an **up/idle status dot** (busy when there are running requests). Shows *No models running* when nothing answers. Same `/api/fleet` poll.
 - **Shareable summary** — on finish/stop it computes peak aggregate, sustained avg, per-stream high/low/avg tok/s, total tokens, avg TTFT/E2E, wall time, and gives you a **📋 Copy for sharing** block.
 - **Zero dependencies** — pure Python stdlib (`http.server`) + one static HTML file. Runs anywhere Python 3 does.
@@ -80,11 +155,11 @@ Set **Parallel**, **Max tokens**, **Temp**, **Thinking**, pick an endpoint, hit 
 
 Every finished run auto-saves to `runs.jsonl` — model, quant/note, cluster, parallel count, peak & sustained aggregate tok/s, per-stream high/low/avg, TTFT, E2E, total tokens, and timestamp. The **📊 Past Runs** tab renders them in a searchable, model-filterable table with a per-run throughput chart, so nothing is ever lost.
 
-By default runs are stored next to the server. To persist them on an external drive, add a `config.json`:
+By default runs are stored next to the server. To persist them on an external drive, add a `config.json` (or set `CALM_RUNS_DIR`):
 ```json
-{ "runs_dir": "/Volumes/YourDrive/coding-agent-monitor-runs" }
+{ "runs_dir": "/path/to/your/drive/coding-agent-monitor-runs" }
 ```
-(`config.json` and `runs.jsonl` are git-ignored.)
+v2 also keeps `recordings/` (full replays), `sweeps.jsonl` (context/users sweeps) and `run_notes.jsonl` (corrections such as a fixed peak; the original rows are never rewritten) in the same folder. `config.json` and every data file are git-ignored.
 
 ## Notes
 
