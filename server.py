@@ -186,7 +186,7 @@ def _probe_model(name, ep, out):
     """Is this endpoint serving? Hit /v1/models (up check) then /metrics for load. Fills out[ep]
     only when up so callers can drop dead endpoints."""
     try:
-        urllib.request.urlopen(ep.rstrip("/") + "/models", timeout=3).read()
+        urllib.request.urlopen(ep.rstrip("/") + "/models", timeout=1.5).read()
     except Exception:
         return
     host = urllib.parse.urlparse(ep).hostname or ep
@@ -194,7 +194,7 @@ def _probe_model(name, ep, out):
          "running": None, "waiting": None, "kv": None}
     try:
         base = ep.rsplit("/v1", 1)[0]
-        raw = urllib.request.urlopen(base + "/metrics", timeout=3).read().decode("utf-8", "ignore")
+        raw = urllib.request.urlopen(base + "/metrics", timeout=1.5).read().decode("utf-8", "ignore")
         for line in raw.splitlines():
             if line.startswith("#"):
                 continue
@@ -422,6 +422,9 @@ def _fleet_snapshot():
 
 
 def stream_one(idx, ep, model, prompt, mx, temp, think, q):
+    # GLM-5.3-Flash: force thinking OFF regardless of the global toggle (2026-08-26)
+    if "glm-5.3" in model.lower() or "glm53" in model.lower():
+        think = False
     ctk = {"enable_thinking": think}
     # MiniMax-M3 uses its own thinking flag, not enable_thinking. Only send it to M3/MiniMax
     # endpoints (sending it to other models errors them out).
@@ -490,6 +493,9 @@ def _filler(tokens):
 def _stream_turn(run, turn, ep, model, messages, cap, temp, think, q):
     """One real streaming chat call. Emits live ttft/deltas; returns timing. Captures the REAL
     prefill size (usage.prompt_tokens) and decode tokens (usage.completion_tokens)."""
+    # GLM-5.3-Flash: force thinking OFF regardless of the global toggle (2026-08-26)
+    if "glm-5.3" in model.lower() or "glm53" in model.lower():
+        think = False
     ctk = {"enable_thinking": think}
     if "minimax" in model.lower() or "m3" in model.lower():
         ctk["thinking_mode"] = "enabled" if think else "disabled"
