@@ -676,7 +676,7 @@ body.running .wlchip{opacity:.5;pointer-events:none}
 .ph .vbar{flex-wrap:nowrap;min-width:0;justify-content:flex-end}
 .ph>.pt{flex:none;white-space:nowrap}
 table.t td .b{height:2.4rem;padding:0 .9rem;font-size:.85rem}
-table.t td.wlc{white-space:normal;min-width:16rem;max-width:24rem}
+table.t td.wlc{white-space:normal;min-width:12rem;max-width:22rem}
 table.t td.wlc b{font:700 1.4rem/1 var(--f-display);font-variation-settings:'wdth' 85;color:var(--ink)}
 table.t td.wlc small{display:block;margin-top:.3rem;color:var(--ink-3);font-size:.9rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 table.t tr.wl-cur td{background:var(--core-dim)}
@@ -794,7 +794,7 @@ table.t td small.sub{display:block;margin-top:.35rem;font:400 .9rem/1 var(--f-mo
       <p>One click runs eight kinds of work through the same model: code, math, prose, structured, narrative, JSON, chat and a tool call. Speed, first-token time, draft acceptance and a quality check land per type.</p></div>
     <div class="cols">
       <div class="panel c8"><div class="ph"><span class="pt">Per workload</span><div class="vbar"><label>Model<select id="tyModel"></select></label></div></div>
-        <div style="overflow:auto"><table class="t"><thead><tr><th class="l">Workload</th><th>Runs</th><th class="l">Last run</th><th>tok/s</th><th>Per agent</th><th>TTFT</th><th>Accept</th><th>QA</th><th></th></tr></thead><tbody id="typesT"></tbody></table></div>
+        <div style="overflow:auto"><table class="t"><thead><tr><th class="l">Workload</th><th>Runs</th><th class="l">Last run</th><th>tok/s</th><th>Per agent</th><th>TTFT</th><th>QA</th><th></th></tr></thead><tbody id="typesT"></tbody></table></div>
         <div class="note" id="tyNote" style="padding-top:1.2rem"></div>
         <div class="ph" style="border-top:1px solid var(--line)"><span class="pt">Latest runs</span><span class="pm">this model · newest first</span></div>
         <div style="overflow:auto"><table class="t"><thead><tr><th class="l">When</th><th class="l">Workload</th><th>Par</th><th>tok/s</th><th>Per agent</th><th>TTFT</th><th>QA</th></tr></thead><tbody id="tyRecent"></tbody></table></div></div>
@@ -948,7 +948,7 @@ table.t td small.sub{display:block;margin-top:.35rem;font:400 .9rem/1 var(--f-mo
     <div class="slate"><span class="no">02</span><h2>Prompt <span>types</span></h2><p>One click runs eight kinds of work through the same model: code, math, prose, structured, narrative, JSON, chat and a tool call. Speed, first-token time, draft acceptance and a quality check land per type.</p></div>
     <div class="wrap"><div class="cols">
       <div class="panel c8"><div class="ph"><span class="pt">Per workload</span><div class="vbar"><label>Model<select id="tyModel"></select></label></div></div>
-        <div style="overflow:auto"><table class="t"><thead><tr><th class="l">Workload</th><th>Runs</th><th class="l">Last run</th><th>tok/s</th><th>Per agent</th><th>TTFT</th><th>Accept</th><th>QA</th><th></th></tr></thead><tbody id="typesT"></tbody></table></div>
+        <div style="overflow:auto"><table class="t"><thead><tr><th class="l">Workload</th><th>Runs</th><th class="l">Last run</th><th>tok/s</th><th>Per agent</th><th>TTFT</th><th>QA</th><th></th></tr></thead><tbody id="typesT"></tbody></table></div>
         <div class="note" id="tyNote" style="padding-top:1.2rem"></div>
         <div class="ph" style="border-top:1px solid var(--line)"><span class="pt">Latest runs</span><span class="pm">this model · newest first</span></div>
         <div style="overflow:auto"><table class="t"><thead><tr><th class="l">When</th><th class="l">Workload</th><th>Par</th><th>tok/s</th><th>Per agent</th><th>TTFT</th><th>QA</th></tr></thead><tbody id="tyRecent"></tbody></table></div></div>
@@ -1800,10 +1800,10 @@ function gapFlag(r){
   if((+r.gap_ms||0)>=400)return `<span class="flag" title="The stream paused ${((+r.gap_ms)/1000).toFixed(1)} s mid-run. The peak window was widened to cover the pause.">pause ${((+r.gap_ms)/1000).toFixed(1)}s</span>`;
   return '';
 }
-function qaFlag(q){
+function qaFlag(q,compact){
   if(!q)return '<span class="mut">—</span>';
-  const m=/^(\d+)\/(\d+)/.exec(q), full=m&&m[1]===m[2];
-  return `<span class="flag ${full?'f-g':/bad/.test(q)?'f-r':'f-v'}" style="margin:0">${esc(q)}</span>`;
+  const m=/^(\d+)\/(\d+)/.exec(q), full=m&&m[1]===m[2], t=compact?q.split(' · ')[0]:q;
+  return `<span class="flag ${full?'f-g':/bad/.test(q)?'f-r':'f-v'}" style="margin:0" title="${esc(q)}">${esc(t)}</span>`;
 }
 function showViewData(v){
   VIEW.cur=v;
@@ -1847,13 +1847,13 @@ async function viewTypes(){
     const d=x=>`<td class="dash">${x}</td>`;
     const lastCell=L?`<td class="l">${esc(ago(L.ts))}${fresh(L.ts)?'<span class="flag f-g">new</span>':''}<small class="sub">${L.parallel}p${L.partial?' · '+(L.ok||'?')+'/'+L.parallel+' done':''}</small></td>`:d('—');
     return `<tr class="${CFG.wl===w?'wl-cur':''}"><td class="l wlc"><b>${esc(W.label)}</b><small>${esc(W.tasks.slice(0,2).map(t=>t.title).join(' · '))}</small></td>
-      <td>${n||'<span class="mut">0</span>'}</td>${lastCell}${L?`<td class="big">${fmt1(+L.sustained)}<small class="sub">${B&&B!==L?'best '+fmt1(+B.sustained):B?'best':''}</small></td><td>${fmt1(+L.avg)}</td><td>${L.ttft!=null?(+L.ttft).toFixed(2)+'s':'—'}</td><td>${L.accept!=null?(+L.accept).toFixed(2):'—'}</td><td>${qaFlag(L.qa)}</td>`:d('—')+d('—')+d('—')+d('—')+d('—')}
+      <td>${n||'<span class="mut">0</span>'}</td>${lastCell}${L?`<td class="big">${fmt1(+L.sustained)}<small class="sub">${B&&B!==L?'best '+fmt1(+B.sustained):B?'best':''}</small></td><td>${fmt1(+L.avg)}</td><td>${L.ttft!=null?(+L.ttft).toFixed(2)+'s':'—'}</td><td>${qaFlag(L.qa,1)}</td>`:d('—')+d('—')+d('—')+d('—')}
       <td><button class="b" data-run="${w}" title="Run this workload on the endpoint picked in RIG">Run</button></td></tr>`;}).join('');
   $('typesT').querySelectorAll('[data-run]').forEach(b=>b.onclick=()=>{if(isBusy())return; CFG.wl=b.dataset.run; saveCfg(); if(UI.onWl)UI.onWl(); if(UI.show)UI.show('live'); startRun();});
   const acc=WL_ORDER.map(w=>[w,last(w)]).filter(([,b])=>b&&b.accept!=null), am=Math.max(1,...acc.map(([,b])=>+b.accept));
   $('tyAcc').innerHTML=WL_ORDER.map(w=>{const b=last(w), v=b&&b.accept!=null?+b.accept:null;
     return `<div class="hb${v==null?' mut':''}"><span>${esc(WORKLOADS[w].short)}</span><span class="tr"><i style="width:${v!=null?(100*v/am).toFixed(1):0}%"></i></span><span class="v">${v!=null?v.toFixed(2):'—'}</span></div>`;}).join('');
-  $('tyRecent').innerHTML=mine.length?mine.slice(0,8).map(r=>`<tr><td class="l">${esc(ago(r.ts))}${fresh(r.ts)?'<span class="flag f-g">new</span>':''}</td><td class="l">${esc(wlOf(rowWl(r)).short)}</td><td>${r.parallel}p${r.partial?'<span class="flag">'+(r.ok||'?')+'/'+r.parallel+' done</span>':''}</td><td class="big">${fmt1(+r.sustained)}</td><td>${fmt1(+r.avg)}</td><td>${r.ttft!=null?(+r.ttft).toFixed(2)+'s':'—'}</td><td>${qaFlag(r.qa)}${gapFlag(r)}</td></tr>`).join('')
+  $('tyRecent').innerHTML=mine.length?mine.slice(0,8).map(r=>`<tr><td class="l">${esc(ago(r.ts))}${fresh(r.ts)?'<span class="flag f-g">new</span>':''}</td><td class="l">${esc(wlOf(rowWl(r)).short)}</td><td>${r.parallel}p${r.partial?'<span class="flag">'+(r.ok||'?')+'/'+r.parallel+' done</span>':''}</td><td class="big">${fmt1(+r.sustained)}</td><td>${fmt1(+r.avg)}</td><td>${r.ttft!=null?(+r.ttft).toFixed(2)+'s':'—'}</td><td>${qaFlag(r.qa,1)}${gapFlag(r)}</td></tr>`).join('')
     :'<tr><td class="l dash" colspan="7">No runs yet.</td></tr>';
   $('tyNote').textContent=mine.length?`${mine.length} runs of ${TY.model}. Each row shows the latest run of that workload; "best" is the fastest complete run. Every live run lands here, partial ones are flagged.`:'No workload runs for this model yet. Pick prompts with the chip by RUN, or press Run on a row.';
 }
